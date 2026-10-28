@@ -756,6 +756,31 @@ def _path_env(node_version: str | None = None) -> dict:
     return env
 
 
+def nvm_use_prefix(node_version: str | None) -> str:
+    """node 脚本命令前缀,让子进程在正确的 node 版本下执行。
+
+    nvm 是 shell 函数不是可执行文件,非交互 /bin/sh 里裸写 `nvm use` 会
+    command not found(实测 rc=127),所以前缀里先 source nvm.sh 再切版本;
+    切不动(版本没装)就输出中文提示并 exit 1,绝不静默用错版本跑起来。
+
+    返回形如:
+      `export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1; nvm use 16 >/dev/null 2>&1 || { echo "⚠️ …"; exit 1; }; `
+
+    用 `;` 分隔而不是 `&&`:start 类脚本自身带 `;`/`&`/`||`,拼 `&&` 会改变
+    原命令的优先级结构。node_version 为空 / 本机没装 nvm → 返回空串(调用方
+    原样执行,不拼)。
+    """
+    if not node_version:
+        return ""
+    nvm_sh = os.path.expanduser("~/.nvm/nvm.sh")
+    if not os.path.isfile(nvm_sh):
+        return ""
+    return (f'export NVM_DIR="${{NVM_DIR:-$HOME/.nvm}}"; '
+            f'[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1; '
+            f'nvm use {node_version} >/dev/null 2>&1 || '
+            f'{{ echo "⚠️ nvm 没有 node {node_version},先 nvm install {node_version}"; exit 1; }}; ')
+
+
 def sh(cmd: str, cwd: str | None = None, timeout: int = 120,
        node_version: str | None = None,
        env_extra: dict | None = None) -> tuple[int, str]:
@@ -932,11 +957,16 @@ def check_registry(cfg: dict) -> list[str]:
             issues.append(f"端口冲突:{grp} 组的 {port} 端口被 {len(owners)} 个条目共用 — "
                           f"{'、'.join(owners)}")
 
-    # 5) node_version 未安装
+    # 5) node_version 未安装 / 已安装但本机跑不起来(架构不匹配)
     for e in entries:
         v = e.get("node_version")
-        if v and not os.path.isdir(os.path.join(NVM_VERSIONS_DIR, f"v{v}")):
+        if not v:
+            continue
+        if not os.path.isdir(os.path.join(NVM_VERSIONS_DIR, f"v{v}")):
             issues.append(f"「{nm(e)}」要求 node {v},但 nvm 里没有安装该版本")
+        elif not _node_runnable(v):
+            issues.append(f"「{nm(e)}」钉的 node {v} 在本机跑不起来(架构不匹配,"
+                          f"如 arm64 Mac 上的 x86_64 包)—— 换个 arm64 版本,或装 Rosetta")
 
     # 6) 发布配置(v2.4+ 的 envs[]):逐环境校验 —— 路径/包名护栏 + 服务器引用。
     #    v2.1 的旧 deploy{} 早已 migrate_envs() 转走,这里不再扫(避免重复报)。
@@ -1059,13 +1089,47 @@ def env_report(e: dict) -> dict[str, str]:
 # > 不钉(走 nvm default)。
 
 
+# node 二进制可执行性缓存:同一版本只探测一次。判据 = 真 spawn 一次
+# `node -v` —— 读 Mach-O 头判不了 fat 包,直接跑一次最准(架构不匹配时
+# spawn 就抛 OSError: Bad CPU type in executable)。
+_node_runnable_cache: dict[str, bool] = {}
+
+
+def _node_runnable(version: str) -> bool:
+    """nvm 里 v{version} 的 node 能否在本机直接执行。
+
+    踩过的坑:arm64 Mac(未装 Rosetta)上 nvm 装的 v14.21.3 是 x86_64 包,
+    spawn 直接报 "Bad CPU type in executable" —— 版本「装了」但根本跑不起来。
+    自动版本匹配必须跳过这类版本,否则老项目(engines >=8.9)会被钉死在
+    一个 spawn 即死的 node 上,启动脚本全军覆没。
+    """
+    v = str(version).lstrip("v")
+    ok = _node_runnable_cache.get(v)
+    if ok is not None:
+        return ok
+    node_bin = os.path.join(NVM_VERSIONS_DIR, f"v{v}", "bin", "node")
+    ok = False
+    if os.path.isfile(node_bin):
+        try:
+            ok = subprocess.run([node_bin, "-v"], capture_output=True,
+                                timeout=8).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            ok = False            # 架构不匹配时 spawn 直接抛 OSError
+    _node_runnable_cache[v] = ok
+    return ok
+
+
 def _installed_node_versions() -> list[tuple[int, int, int, str]]:
-    """已安装的 nvm node 版本列表,升序:[(major, minor, patch, "20.20.2")]。"""
+    """已安装**且本机跑得起来**的 nvm node 版本,升序:[(major, minor, patch, "20.20.2")]。
+
+    跑不起来的版本(如 arm64 机上的 x86_64 包)直接跳过 —— 宁可让匹配落空
+    走告警分支,也不能把命令钉到一个 spawn 即死的 node 上。
+    """
     out: list[tuple[int, int, int, str]] = []
     for d in glob.glob(os.path.expanduser("~/.nvm/versions/node/v*/bin")):
         base = os.path.basename(os.path.dirname(d))          # v20.20.2
         m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", base)
-        if m:
+        if m and _node_runnable(base[1:]):
             out.append((int(m.group(1)), int(m.group(2)),
                         int(m.group(3)), base[1:]))
     out.sort()
@@ -1994,6 +2058,9 @@ def deploy_build(local_dir: str, script: str, node_version: str | None = None,
     if not local_dir or not os.path.isdir(local_dir):
         return False, f"本地目录不存在:{local_dir}"
     cmd = build_cmd or f"npm run {shlex.quote(script)}"
+    # node 项目构建前先切到项目要求的 node 版本(老项目在 node 24 下构建会炸)
+    if not build_cmd:
+        cmd = nvm_use_prefix(node_version) + cmd
     log(f"▶ 构建 {script}: {cmd}")
     code, out = sh(cmd, cwd=local_dir, timeout=timeout, node_version=node_version)
     if code != 0:

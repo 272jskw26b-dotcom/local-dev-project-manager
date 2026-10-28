@@ -60,6 +60,7 @@ from pc_core import (  # noqa: F401
     # v3.0 密钥外置 + 发布前 Git 检查:冒烟脚本要用,同样 re-export。
     deploy_git_check, ensure_env_ids, git_state, load_secrets, save_secrets,
     resolve_node_version, secrets_path,
+    nvm_use_prefix,
 )
 # 常量经本文件再导出一层:`pc.GROUPS` / `pc.SYSTEM_TAB` 等旧写法不能断。
 from pc_const import (  # noqa: F401
@@ -1885,6 +1886,9 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
         nv = resolve_node_version(e)          # node 版本自动选择(引擎/字段/.nvmrc)
         if nv:
             self.log(f"🐳 [{e['name']}] 使用 node v{nv}", e["id"])
+            # 老项目在 node 24 下启动会炸:start 前先 nvm use 切到要求的版本
+            if op == "start":
+                cmd = nvm_use_prefix(nv) + cmd
         if op == "start":
             self.starting[e["id"]] = time.time()   # P0-1:记录启动时刻,超时转红
         else:
@@ -2168,11 +2172,16 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
     def act_custom(self, e: dict, act: dict):
         if act.get("confirm") and not messagebox.askyesno("确认操作", f"执行「{act['label']}」?\n{act['cmd']}"):
             return
+        nv = resolve_node_version(e)
+        cmd = act["cmd"]
+        if nv:
+            # 自定义动作也可能跑 npm/node 命令,先切到项目要求的 node 版本
+            cmd = nvm_use_prefix(nv) + cmd
         self.log(f"▶ [{e['name']}] {act['label']}: {act['cmd']}", e["id"])
 
         def job():
-            code, out = sh(act["cmd"], cwd=e.get("dir"),
-                           node_version=resolve_node_version(e))
+            code, out = sh(cmd, cwd=e.get("dir"),
+                           node_version=nv)
             self.q.put(("log", f"{'✅' if code == 0 else '❌'} [{e['name']}] {act['label']}(退出码 {code})\n{out}",
                         e["id"]))
 
@@ -2567,6 +2576,9 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
             logpath = f"/tmp/pc-{safe_name(e['id'])}-{safe_name(name)}.log"
             open(logpath, "w").close()   # 清空旧日志
             cmd = f"cd '{e['dir']}' && nohup {cmd_full} > '{logpath}' 2>&1 &"
+            if nv:
+                # npm 脚本前先切到项目要求的 node 版本(老项目在 node 24 下启动会炸)
+                cmd = nvm_use_prefix(nv) + cmd
             # ★ 用户的原话:「运行项目 a 的启动脚本,自动新加一个日志 tab 显示这个项目的」
             # 所以启动行与结果行必须写进**这个项目**的 tab,不是系统 tab。
             self.log(f"▶ [{disp}] {cmd_full}(日志: {logpath})", e["id"])
@@ -2590,6 +2602,9 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
             if name in ("start", "restart"):
                 self.starting[e["id"]] = time.time()   # P0-1 带时间戳
                 self._log_starting_hint(e)
+            if nv and cmd_full.startswith("npm"):
+                # npm 脚本前先切到项目要求的 node 版本
+                cmd_full = nvm_use_prefix(nv) + cmd_full
 
             def job():
                 code, out = sh(cmd_full, cwd=e.get("dir"), timeout=600,
