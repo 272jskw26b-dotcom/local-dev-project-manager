@@ -114,6 +114,17 @@ do_build() {
 
 do_deploy() {
     [ -d "dist/$APP_NAME" ] || die "没有可部署的产物，请先执行 ./build.sh build"
+    # 保险:历史版本(v3.2 前)的 base_dir() 会把 projects.json 写进 .app 包内
+    # (三层 dirname 只到 .app 根),rm -rf 会连带删掉配置。删除前先抢救出来,
+    # 备份为 *.rescued-时间戳,不会被 App 误认成生效配置。
+    for f in projects.json projects.json.bak secrets.json secrets.json.bak; do
+        if [ -f "$DESKTOP/$f" ]; then
+            mkdir -p "$HOME/Library/Application Support/ProjectConsole"
+            dest="$HOME/Library/Application Support/ProjectConsole/$f.rescued-$(date +%Y%m%d%H%M%S)"
+            cp -p "$DESKTOP/$f" "$dest" \
+                && c_warn "⚠️ 发现包内旧配置 $f,已抢救到: $dest"
+        fi
+    done
     # 关闭正在运行的实例（注意匹配完整路径，避免误杀其他进程）
     pkill -f "Desktop/$APP_NAME" 2>/dev/null || true
     sleep 1

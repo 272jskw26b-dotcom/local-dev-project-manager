@@ -38,6 +38,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import font as tkfont
 
 import pc_core
 # 模块拆分后 re-export:保持 `import project_console as pc` 的旧用法兼容
@@ -793,11 +794,13 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
         finally:
             menu.grab_release()
 
-    def _section(self, parent, title, headpad: int = 18, innerpad: int = 24):
+    def _section(self, parent, title, headpad: int = 18, innerpad: int = 24,
+                 head_extra=None):
         """分区卡片:圆角描边 + accent 色标题点缀。
 
         `headpad/innerpad` 可调:两列布局(各占 50%)里必须收窄缩进,
         否则左缩进就把半屏宽度吃掉一半。
+        `head_extra(head)`:可选,在标题行挂右侧控件(如备注区的保存状态)。
         """
         # 标题行:accent 竖条 + 加粗标题文字
         head = tk.Frame(parent, bg=self._c("card"))
@@ -806,6 +809,8 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
                  font=("PingFang SC", 12, "bold")).pack(side="left")
         tk.Label(head, text=title, bg=self._c("card"), fg=self._c("fg"),
                  font=("PingFang SC", 12, "bold")).pack(side="left", padx=(2, 0))
+        if head_extra:
+            head_extra(head)
         # 内容区:带左缩进的玻璃底
         inner = tk.Frame(parent, bg=self._c("card"))
         inner.pack(fill="x", padx=innerpad, pady=(4, 6))
@@ -2087,7 +2092,20 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
         if e.get("kind") != "repo":
             return
         eid = e["id"]
-        inner = self._section(self.dinner, "备注")
+
+        # 保存状态放在分区标题行最右侧(顶部) —— 不再垫在输入框下面
+        # 抢高度;输入中/已保存都只占标题行右端一点位置。
+        # (Label 必须以 head 为 master 创建——Tk 的 widget 没法事后换爹,
+        # 所以放到 head_extra 回调里再建。)
+        state: tk.Label = None
+
+        def mount_state(head):
+            nonlocal state
+            state = tk.Label(head, bg=self._c("card"), fg=self._c("mut"),
+                             anchor="e", font=("PingFang SC", 9))
+            state.pack(side="right", padx=(0, 2))
+
+        inner = self._section(self.dinner, "备注", head_extra=mount_state)
         box = tk.Text(inner, height=4, wrap="word",
                       bg=self._c("log_bg"), fg=self._c("fg"),
                       insertbackground=self._c("fg"),
@@ -2096,12 +2114,39 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
                       highlightbackground=self._c("line"),
                       highlightcolor=self._c("accent"),
                       font=("PingFang SC", 11))
-        box.pack(fill="x", pady=(2, 0))
+        box.pack(fill="both", expand=True, pady=(2, 0))
         box.insert("1.0", str(e.get("note") or ""))
-        hint = tk.Label(inner, text="输入即自动保存,给这个目录留点说明",
-                        bg=self._c("card"), fg=self._c("mut"),
-                        anchor="w", font=("PingFang SC", 9))
-        hint.pack(anchor="w", pady=(2, 0))
+
+        # 高度自适应:渲染完量一遍视口,让备注框吃掉剩余空间(v3.1 用户
+        # 要求「高度太低、直接把下面空间占满」)。详情区是滚动 Canvas,
+        # pack(fill="both", expand=True) 无从发力,只能按「视口高度 - 备注框
+        # 在画布内容里的位置」换算行数;行高用字体 metrics 实测,避免几像素
+        # 溢出把滚动条勾出来。
+        def fit_note_height(_ev=None):
+            try:
+                view_h = self._dcanvas.winfo_height()
+                scrolled = self._dcanvas.canvasy(0)   # 视口顶在画布内容的 y
+                top = max(0, box.winfo_rooty() - self._dcanvas.winfo_rooty()
+                          + scrolled)
+                lines = max(4, int((view_h - top - 16) // _note_line_h))
+                if int(box.cget("height")) != lines:
+                    box.configure(height=lines)
+            except tk.TclError:
+                pass   # 控件已销毁(切到别的条目),忽略
+
+        _note_line_h = max(1, tkfont.Font(
+            font=("PingFang SC", 11)).metrics("linespace"))
+        box.bind("<Configure>", lambda _ev: box.after_idle(fit_note_height))
+        # resize 用「单绑定 + 代际替换」:绑定只挂一次、永远调当前 _note_fit,
+        # 每次渲染只替换引用 —— 旧闭包失去引用自然回收,处理器不随切换累积
+        # (Tk 的 unbind(funcid) 在部分版本不摘脚本,不能靠它)。
+        if not getattr(self, "_note_fit_bound", False):
+            self._note_fit_bound = True
+            self._dcanvas.bind(
+                "<Configure>",
+                lambda ev: (fit := getattr(self, "_note_fit", None))
+                and fit(ev), add="+")
+        self._note_fit = fit_note_height
 
         def cancel_timer():
             tid = getattr(self, "_note_debounce", None)
@@ -2127,13 +2172,14 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
             try:
                 save_config(self.cfg)
                 try:
-                    hint.configure(text="💾 已保存 " + time.strftime("%H:%M:%S"))
+                    state.configure(text="💾 已保存 " + time.strftime("%H:%M:%S"),
+                                    fg=self._c("green"))
                 except tk.TclError:
                     pass
             except Exception as ex:  # noqa: BLE001
                 self.log(f"❌ [{self.disp(e)}] 备注保存失败: {ex}", eid)
                 try:
-                    hint.configure(text=f"❌ 保存失败: {ex}")
+                    state.configure(text=f"❌ 保存失败: {ex}", fg=self._c("red"))
                 except tk.TclError:
                     pass
 

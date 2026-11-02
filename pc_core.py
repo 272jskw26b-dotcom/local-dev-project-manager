@@ -49,15 +49,18 @@ def app_support_dir() -> str:
 def base_dir() -> str:
     """app 自身所在目录(注册表首选查找位置)。
 
-    源码运行 = 本文件目录;打包后 = .app 所在目录(PyInstaller onefile 的
-    可执行文件位于 xxx.app/Contents/MacOS/ 内,向上两级即 .app 旁边)。
+    源码运行 = 本文件目录;打包后 = .app **旁边**的目录(PyInstaller 的
+    可执行文件位于 xxx.app/Contents/MacOS/ 内,向上四级才是 .app 所在
+    目录 —— 以前只走三级落到 .app 包内,配置跟着包走,build.sh deploy
+    的 rm -rf 一次就把配置连锅端了,v3.2 修正)。
     可用环境变量 PROJ_CONSOLE_DIR 覆盖。
     """
     env = os.environ.get("PROJ_CONSOLE_DIR")
     if env:
         return env
     if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.dirname(os.path.dirname(sys.executable)))
+        return os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.dirname(sys.executable))))
     return os.path.dirname(os.path.abspath(__file__))
 
 
@@ -1230,14 +1233,17 @@ def resolve_node_version(e: dict | None = None) -> str | None:
 #     便于 QA 在不跑真实 npm build、不连真实服务器的情况下逐步骤验证。
 # ============================================================================
 
-# 系统目录黑名单:仅拦自身(/usr/share/nginx/html 这类必须放行)
-BLACKLIST_EXACT = frozenset({"/", "/usr", "/var"})
+# 系统目录黑名单:仅拦自身(/usr/share/nginx/html、/usr/local/nginx 这类必须放行)
+# /usr/local 从 TREE 挪到 EXACT:v3.2 起允许部署到 /usr/local 下的子目录
+# (nginx 站点常装这儿),但 /usr/local 本身仍拒 —— 发布是「整体替换目录」
+# (mv <path> <path>.bak),写到 /usr/local 会把整个目录搬走。
+BLACKLIST_EXACT = frozenset({"/", "/usr", "/var", "/usr/local"})
 # 系统目录黑名单:自身 + 全部子目录都要拦
 BLACKLIST_TREE = frozenset({
-    "/bin", "/sbin", "/etc", "/lib", "/usr/bin", "/usr/local", "/var/log",
+    "/bin", "/sbin", "/etc", "/lib", "/usr/bin", "/var/log",
     "/root", "/tmp", "/System", "/Library", "/private",
 })
-MIN_PATH_DEPTH = 3          # 远端路径至少 3 层(/a/b 拒绝,/a/b/c 通过)
+MIN_PATH_DEPTH = 2          # 远端路径至少 2 层(/a 拒绝,/a/b 通过)
 MIN_FREE_KB = 100 * 1024    # 远端可用空间下限 100MB(df -P 的 1K 块)
 # 路径里出现这些字符直接拒绝:远端命令要靠 shell 拼,避免注入与转义歧义
 _FORBIDDEN_PATH_CHARS = (" ", "\t", "'", '"', "\\", "$", "`", "\n", "\r", "\x00")
