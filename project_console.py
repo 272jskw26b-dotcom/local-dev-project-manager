@@ -178,6 +178,11 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
         self.after(AUTO_REFRESH_MS, self._auto_refresh)
         self.after(1500, self._tail_loop)
         self.after(1000, self._deploy_tick)
+        # 无响应看门狗:主线程心跳停滞 >90s 时自动落盘全线程 Python 栈
+        self._hb = 0
+        self.after(500, self._heartbeat)
+        threading.Thread(target=self._watchdog_thread, daemon=True,
+                         name="hang-watchdog").start()
         self.log(f"🗂 注册表: {config_path()}")
         # v3.0:密码/账号外置在同目录 secrets.json(gitignore),横幅里说清楚
         # 存在哪,免得用户翻 projects.json 找不到密码字段以为丢了。
@@ -188,6 +193,54 @@ class App(LogPanelMixin, EnvPanelMixin, ServersMixin, tk.Tk):
         # 延后到 UI 建完再弹——askdirectory 需要父窗口,空列表正好做背景。
         if pc_core.last_config_missing and not self.cfg.get("_onboarded"):
             self.after(400, self.run_onboarding)
+
+    # ------------------------------------------------ 无响应看门狗(2026-11-05)
+
+    def _heartbeat(self):
+        """看门狗心跳:主线程还在跑事件循环,这个计数就会一直涨。
+
+        本体只有 += 和 after 重排,不可能抛异常(抛了心跳就断,会误报)。
+        """
+        self._hb += 1
+        try:
+            self.after(500, self._heartbeat)
+        except tk.TclError:
+            pass                        # 窗口销毁中,进程马上退出,无所谓
+
+    def _watchdog_thread(self):
+        """后台守护线程:主线程停滞 >90s → faulthandler 落盘全线程栈。
+
+        背景:系统 hang 报告(2026-11-03,无响应 4445s、CPU≈0)证明主线程
+        曾在某个 Tk 回调里卡死在 threading 锁上永不返回,但 .hang 报告里
+        Python 帧无法符号化、静态排查也找不到无界等待点 —— 必须运行时抓现行。
+        栈文件:~/Library/Application Support/ProjectConsole/hang_stacks.log
+        停滞期间每 30s 转储一次,最多 6 次(够定位,不做无限刷盘);恢复即清零。
+        """
+        import faulthandler
+        path = os.path.join(pc_core.app_support_dir(), "hang_stacks.log")
+        last_hb, last_change, last_dump, dumps = -1, time.time(), 0.0, 0
+        while True:
+            time.sleep(5)
+            hb = getattr(self, "_hb", -1)
+            now = time.time()
+            if hb != last_hb:          # 主线程活着
+                last_hb, last_change, dumps = hb, now, 0
+                continue
+            stalled = now - last_change
+            if stalled < 90 or dumps >= 6 or now - last_dump < 30:
+                continue
+            dumps += 1
+            last_dump = now
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                if os.path.exists(path) and os.path.getsize(path) > 2 * 1024 * 1024:
+                    os.remove(path)    # 超 2MB 清掉旧记录,防无限增长
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(f"\n===== 主线程无响应 {int(stalled)}s · "
+                            f"{time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+                    faulthandler.dump_traceback(file=f, all_threads=True)
+            except Exception:  # noqa: BLE001 — 诊断代码绝不能影响主流程
+                pass
 
     # ------------------------------------------------ UI 基建
 
